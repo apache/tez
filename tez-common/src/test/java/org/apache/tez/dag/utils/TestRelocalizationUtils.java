@@ -24,8 +24,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import java.util.Arrays;
 import java.util.Collections;
 
-import org.apache.hadoop.fs.Path;
-
 import org.junit.jupiter.api.Test;
 
 public class TestRelocalizationUtils {
@@ -34,17 +32,35 @@ public class TestRelocalizationUtils {
   public void plainFileNameIsAccepted() {
     assertDoesNotThrow(() -> RelocalizationUtils.validateDestName("lib.jar"));
     assertDoesNotThrow(() -> RelocalizationUtils.validateDestName("some-name_1.tar.gz"));
+    assertDoesNotThrow(() -> RelocalizationUtils.validateDestName(".hidden"));
+    assertDoesNotThrow(() -> RelocalizationUtils.validateDestName("a..b.jar"));
+  }
+
+  @Test
+  public void relativeSubdirectoryIsAccepted() {
+    assertDoesNotThrow(() -> RelocalizationUtils.validateDestName("lib/foo.jar"));
+    assertDoesNotThrow(() -> RelocalizationUtils.validateDestName("a/b/c.jar"));
   }
 
   @Test
   public void traversalIsRejected() {
-    // Any path separator or parent-directory reference must be refused: those
-    // are the shapes that let a submitter's key redirect the AM download to
+    // Absolute paths, backslashes and any '.'/'..'/empty segment must be refused:
+    // those are the shapes that let a submitter's key redirect the AM download to
     // a location outside its working directory.
     assertThrows(IllegalArgumentException.class,
         () -> RelocalizationUtils.validateDestName("../evil.jar"));
     assertThrows(IllegalArgumentException.class,
-        () -> RelocalizationUtils.validateDestName("dir/child.jar"));
+        () -> RelocalizationUtils.validateDestName("lib/../../evil.jar"));
+    assertThrows(IllegalArgumentException.class,
+        () -> RelocalizationUtils.validateDestName("lib/.."));
+    assertThrows(IllegalArgumentException.class,
+        () -> RelocalizationUtils.validateDestName("./lib.jar"));
+    assertThrows(IllegalArgumentException.class,
+        () -> RelocalizationUtils.validateDestName("lib//foo.jar"));
+    assertThrows(IllegalArgumentException.class,
+        () -> RelocalizationUtils.validateDestName("lib/"));
+    assertThrows(IllegalArgumentException.class,
+        () -> RelocalizationUtils.validateDestName("evil\0.jar"));
     assertThrows(IllegalArgumentException.class,
         () -> RelocalizationUtils.validateDestName("dir\\child.jar"));
     assertThrows(IllegalArgumentException.class,
@@ -76,24 +92,16 @@ public class TestRelocalizationUtils {
   }
 
   /**
-   * A URI-scheme opaque form such as {@code "file:.."} is rejected today: the
-   * {@code new Path(destName)} call inside {@link RelocalizationUtils#validateDestName}
-   * throws {@link IllegalArgumentException} from Hadoop's URI parser
-   * ("Relative path in absolute URI"). And {@code new Path(cwd, "file:..")}
-   * — the very next construction in {@code downloadResource} — throws
-   * identically, so the value cannot reach {@code copyToLocalFile} and
-   * cannot resolve outside {@code cwd}.
+   * ':' is rejected explicitly rather than relying on {@code new Path(destName)} throwing:
+   * on Windows {@code new Path("C:evil.jar")} parses fine and is not absolute.
    */
   @Test
-  public void uriSchemeOpaqueFormIsRejected() {
+  public void colonIsRejected() {
     for (String s : new String[]{"file:..", "file:../evil.jar", "file:evil.jar",
-        "mailto:x", "C:evil.jar"}) {
+        "mailto:x", "C:evil.jar", "lib/C:evil.jar", "foo:bar.jar"}) {
       assertThrows(IllegalArgumentException.class,
           () -> RelocalizationUtils.validateDestName(s),
           "validateDestName should reject " + s);
-      assertThrows(IllegalArgumentException.class,
-          () -> new Path(new Path("/tmp/work"), s),
-          "new Path(cwd, s) should also throw for " + s);
     }
   }
 }

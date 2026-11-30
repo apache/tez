@@ -63,6 +63,7 @@ import org.apache.hadoop.util.Time;
 import org.apache.hadoop.yarn.api.records.ApplicationAttemptId;
 import org.apache.hadoop.yarn.api.records.ApplicationId;
 import org.apache.hadoop.yarn.api.records.ContainerId;
+import org.apache.hadoop.yarn.api.records.LocalResource;
 import org.apache.hadoop.yarn.util.MonotonicClock;
 import org.apache.hadoop.yarn.util.SystemClock;
 import org.apache.tez.client.TezApiVersionInfo;
@@ -76,6 +77,7 @@ import org.apache.tez.dag.api.DagTypeConverters;
 import org.apache.tez.dag.api.NamedEntityDescriptor;
 import org.apache.tez.dag.api.TezConfiguration;
 import org.apache.tez.dag.api.TezConstants;
+import org.apache.tez.dag.api.TezException;
 import org.apache.tez.dag.api.TezUncheckedException;
 import org.apache.tez.dag.api.UserPayload;
 import org.apache.tez.dag.api.records.DAGProtos;
@@ -469,6 +471,41 @@ public class TestDAGAppMaster {
     TezUncheckedException e2 = assertThrows(TezUncheckedException.class, () -> dam.getContext().getApplicationACLs());
     assertTrue(e2.getMessage()
         .contains("Cannot get ApplicationACLs before all services have started, The current service state is STOPPED"));
+  }
+
+  @Test
+  @Timeout(value = 20000, unit = TimeUnit.MILLISECONDS)
+  public void testRejectedSubmissionLeavesStateUntouched() throws Exception {
+    ApplicationId appId = ApplicationId.newInstance(1, 1);
+    ApplicationAttemptId attemptId = ApplicationAttemptId.newInstance(appId, 1);
+    DAGAppMasterForTest dam = new DAGAppMasterForTest(attemptId, true);
+    TezConfiguration conf = new TezConfiguration(false);
+    conf.setBoolean(TezConfiguration.DAG_RECOVERY_ENABLED, false);
+    dam.init(conf);
+    dam.start();
+    try {
+      Field currentDagField = DAGAppMaster.class.getDeclaredField("currentDAG");
+      currentDagField.setAccessible(true);
+      Field amResourcesField = DAGAppMaster.class.getDeclaredField("amResources");
+      amResourcesField.setAccessible(true);
+      @SuppressWarnings("unchecked")
+      Map<String, LocalResource> amResources = (Map<String, LocalResource>) amResourcesField.get(dam);
+      Map<String, LocalResource> amResourcesBefore = new HashMap<>(amResources);
+
+      Map<String, LocalResource> additionalResources = new HashMap<>();
+      additionalResources.put("ok.jar", mock(LocalResource.class));
+      additionalResources.put("../evil.jar", mock(LocalResource.class));
+      DAGPlan dagPlan = DAGPlan.newBuilder().setName("rejected").build();
+
+      TezException e = assertThrows(TezException.class,
+          () -> dam.submitDAGToAppMaster(dagPlan, additionalResources));
+      assertTrue(e.getCause() instanceof IllegalArgumentException, "Unexpected cause: " + e.getCause());
+      assertNull(currentDagField.get(dam), "currentDAG must not be set by a rejected submission");
+      assertNull(dam.getContext().getCurrentDAG(), "context DAG must not be set by a rejected submission");
+      assertEquals(amResourcesBefore, amResources, "amResources must not change on a rejected submission");
+    } finally {
+      dam.stop();
+    }
   }
 
   @Test

@@ -80,22 +80,30 @@ public final class RelocalizationUtils {
     return dFile.makeQualified(FileSystem.getLocal(conf).getUri(), cwd);
   }
 
+  /**
+   * Validate a resource name used as a path relative to the AM working directory.
+   * Relative subdirectories such as {@code lib/foo.jar} are allowed; anything that could
+   * resolve outside the working directory is rejected. The checks are purely lexical, so
+   * they behave the same on every platform.
+   */
   static void validateDestName(String destName) {
     if (destName == null || destName.isEmpty()) {
       throw new IllegalArgumentException("Resource name must not be empty");
     }
-    if (destName.indexOf('/') >= 0 || destName.indexOf('\\') >= 0
-        || destName.indexOf('\0') >= 0) {
-      throw new IllegalArgumentException(
-          "Resource name must not contain path separators: " + destName);
+    // '\\' is a separator on Windows, ':' introduces a URI scheme or drive letter
+    // (e.g. "file:..", "C:evil.jar"), and a null character ('\0') would end the path
+    // early if it reached native code.
+    if (destName.indexOf('\\') >= 0 || destName.indexOf(':') >= 0 || destName.indexOf('\0') >= 0) {
+      throw new IllegalArgumentException("Resource name contains illegal characters: " + destName);
     }
-    if (destName.equals(".") || destName.equals("..")) {
-      throw new IllegalArgumentException(
-          "Resource name must not be a parent-directory reference: " + destName);
+    if (destName.startsWith("/")) {
+      throw new IllegalArgumentException("Resource name must not be absolute: " + destName);
     }
-    if (new Path(destName).isAbsolute()) {
-      throw new IllegalArgumentException(
-          "Resource name must not be absolute: " + destName);
+    for (String segment : destName.split("/", -1)) {
+      if (segment.isEmpty() || segment.equals(".") || segment.equals("..")) {
+        throw new IllegalArgumentException(
+            "Resource name must be a normalized relative path: " + destName);
+      }
     }
   }
 }
