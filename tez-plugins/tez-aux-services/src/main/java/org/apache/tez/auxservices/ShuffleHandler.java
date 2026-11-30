@@ -979,7 +979,7 @@ public class ShuffleHandler extends AuxiliaryService {
       this.port = port;
     }
 
-    private List<String> splitMaps(List<String> mapq) throws IOException {
+    private List<String> splitMaps(List<String> mapq) {
       if (null == mapq) {
         return null;
       }
@@ -987,8 +987,8 @@ public class ShuffleHandler extends AuxiliaryService {
       for (String s : mapq) {
         for (String mapId : s.split(",")) {
           // Self-defending sink: reject values that could escape the output dir.
-          if (mapId == null || !ATTEMPT_ID_PATTERN.matcher(mapId).matches()) {
-            throw new IOException("Invalid mapId: " + mapId);
+          if (!ATTEMPT_ID_PATTERN.matcher(mapId).matches()) {
+            throw new IllegalArgumentException("Invalid mapId: " + mapId);
           }
           ret.add(mapId);
         }
@@ -1062,7 +1062,7 @@ public class ShuffleHandler extends AuxiliaryService {
       final List<String> mapIds;
       try {
         mapIds = splitMaps(q.get("map"));
-      } catch (IOException e) {
+      } catch (IllegalArgumentException e) {
         sendError(ctx, e.getMessage(), BAD_REQUEST);
         return;
       }
@@ -1282,13 +1282,6 @@ public class ShuffleHandler extends AuxiliaryService {
       }
       if (notEmptyAndContains(taskAttemptFailedQ,"delete") && !isNullOrEmpty(taskAttemptIdQ)) {
         for (String taskAttemptId : taskAttemptIdQ) {
-          // taskAttemptId is used as a startsWith prefix over the DAG output
-          // directory listing; keep the accepted form strict.
-          if (taskAttemptId == null
-              || !ATTEMPT_ID_PATTERN.matcher(taskAttemptId).matches()) {
-            LOG.warn("Ignoring taskAttempt delete for invalid attempt id: {}", taskAttemptId);
-            continue;
-          }
           String baseStr = getBaseLocation(jobQ.get(0), dagIdQ.get(0), userRsrc.get(jobQ.get(0)));
           try {
             FileSystem fs = FileSystem.getLocal(conf).getRaw();
