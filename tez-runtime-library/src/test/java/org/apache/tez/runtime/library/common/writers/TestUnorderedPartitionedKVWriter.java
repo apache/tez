@@ -110,6 +110,7 @@ import com.google.common.collect.LinkedListMultimap;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Sets;
 import com.google.protobuf.ByteString;
+import com.sun.management.ThreadMXBean;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -1610,12 +1611,12 @@ public class TestUnorderedPartitionedKVWriter {
 
   /**
    * A spill sizes each partition's stream to the partition without reading the codec's buffer size
-   * per stream, and writes the bytes of an unsized writer: a final spill of many partitions, spills
-   * of several buffers each, and a merge of many spills.
+   * per stream, and writes the bytes of a writer with the configured buffer sizes: a final spill of
+   * many partitions, spills of several buffers each, and a merge of many spills.
    */
   @Test
   public void testSpillStreamsSizedToPartitions() throws IOException, InterruptedException {
-    setupInit(true, ReportPartitionStats.DISABLED);
+    setupInit(true, ReportPartitionStats.NONE);
     int numPartitions = 1009;
     UnorderedPartitionedKVWriter kvWriter = createSnappyWriter(numPartitions, 16 << 20, -1, true);
     write(kvWriter, 50_000);
@@ -1630,31 +1631,31 @@ public class TestUnorderedPartitionedKVWriter {
     assertEquals(reads, conf.reads.get());
     // The configured buffers would take 320 KiB per partition: 256 KiB codec + 64 KiB write buffer.
     assertTrue(allocated < numPartitions * 32L * 1024, "allocated " + allocated);
-    assertPartitionsWrittenUnsized(kvWriter, kvWriter.finalOutPath, kvWriter.finalIndexPath, numPartitions);
+    assertPartitionsMatchConfiguredWriter(kvWriter, kvWriter.finalOutPath, kvWriter.finalIndexPath, numPartitions);
 
     numPartitions = 10;
     kvWriter = createSnappyWriter(numPartitions, 10 << 10, 1 << 10, false);
     write(kvWriter, 5000);
     kvWriter.close();
-    assertTrue(kvWriter.spillLimit > 1);
+    assertEquals(10, kvWriter.spillLimit, "each spill should take all 10 buffers");
     for (int i = 0; i < kvWriter.numSpills.get(); i++) {
-      assertPartitionsWrittenUnsized(kvWriter, kvWriter.outputFileHandler.getSpillFileForWrite(i, 0),
+      assertPartitionsMatchConfiguredWriter(kvWriter, kvWriter.outputFileHandler.getSpillFileForWrite(i, 0),
           kvWriter.outputFileHandler.getSpillIndexFileForWrite(i, 0), numPartitions);
     }
 
     kvWriter = createSnappyWriter(numPartitions, 2048, -1, true);
     write(kvWriter, 5000);
     kvWriter.close();
-    assertTrue(kvWriter.numSpills.get() > 100);
-    assertPartitionsWrittenUnsized(kvWriter, kvWriter.finalOutPath, kvWriter.finalIndexPath, numPartitions);
+    assertTrue(kvWriter.numSpills.get() > 100,
+        "expected a merge of many spills (~120: two 1 KiB buffers of 24 B records), got " + kvWriter.numSpills.get());
+    assertPartitionsMatchConfiguredWriter(kvWriter, kvWriter.finalOutPath, kvWriter.finalIndexPath, numPartitions);
   }
 
   /** Spills of a writer without final merge take all its buffers. */
   private UnorderedPartitionedKVWriter createSnappyWriter(int numPartitions, long availableMemory,
       int maxSingleBufferSizeBytes, boolean finalMerge) throws IOException {
     OutputContext outputContext = createMockOutputContext(new TezCounters(), ApplicationId.newInstance(10000000, 1),
-        UUID.randomUUID().toString(), defaultConf.get(TezConfiguration.TEZ_AM_SHUFFLE_AUXILIARY_SERVICE_ID,
-            TezConfiguration.TEZ_AM_SHUFFLE_AUXILIARY_SERVICE_ID_DEFAULT));
+        UUID.randomUUID().toString(), TezConfiguration.TEZ_AM_SHUFFLE_AUXILIARY_SERVICE_ID_DEFAULT);
     Configuration conf = new ReadCountingConfiguration(
         createConfiguration(outputContext, IntWritable.class, LongWritable.class, true, maxSingleBufferSizeBytes),
         CommonConfigurationKeys.IO_COMPRESSION_CODEC_SNAPPY_BUFFERSIZE_KEY);
@@ -1677,12 +1678,11 @@ public class TestUnorderedPartitionedKVWriter {
   }
 
   private static long getCurrentThreadAllocatedBytes() {
-    return ((com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean())
-        .getCurrentThreadAllocatedBytes();
+    return ((ThreadMXBean) ManagementFactory.getThreadMXBean()).getCurrentThreadAllocatedBytes();
   }
 
-  /** Each partition of the output holds the bytes an unsized writer writes for its records. */
-  private static void assertPartitionsWrittenUnsized(UnorderedPartitionedKVWriter kvWriter, Path outputPath,
+  /** Each partition of the output holds the bytes a writer with the configured buffer sizes writes for its records. */
+  private static void assertPartitionsMatchConfiguredWriter(UnorderedPartitionedKVWriter kvWriter, Path outputPath,
       Path indexPath, int numPartitions) throws IOException {
     byte[] output = new byte[(int) localFs.getFileStatus(outputPath).getLen()];
     try (FSDataInputStream in = localFs.open(outputPath)) {
@@ -1700,8 +1700,8 @@ public class TestUnorderedPartitionedKVWriter {
       byte[] segment = Arrays.copyOfRange(output, start, start + (int) indexRecord.getPartLength());
       Reader reader = new Reader(new ByteArrayInputStream(segment), segment.length, kvWriter.codec, null, null,
           false, 0, -1);
-      ByteArrayOutputStream unsized = new ByteArrayOutputStream();
-      IFile.Writer writer = new IFile.Writer(null, null, new FSDataOutputStream(unsized, null), null, null,
+      ByteArrayOutputStream configuredOutput = new ByteArrayOutputStream();
+      IFile.Writer writer = new IFile.Writer(null, null, new FSDataOutputStream(configuredOutput, null), null, null,
           kvWriter.codec, null, null);
       while (reader.nextRawKey(key)) {
         reader.nextRawValue(value);
@@ -1709,7 +1709,7 @@ public class TestUnorderedPartitionedKVWriter {
       }
       reader.close();
       writer.close();
-      assertArrayEquals(unsized.toByteArray(), segment, "partition " + i);
+      assertArrayEquals(configuredOutput.toByteArray(), segment, "partition " + i);
     }
   }
 

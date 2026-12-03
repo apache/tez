@@ -222,7 +222,7 @@ public class TestCodecUtils {
     conf.setInt(CodecUtils.getBufferSizeProperty(codecClass.getName()), 64 * 1024);
     CompressionCodec codec = ReflectionUtils.newInstance(codecClass, conf);
     int bufferSize = CodecUtils.getOutputBufferSize(codec);
-    assertEquals(64 * 1024, bufferSize);
+    assertEquals(64 * 1024, bufferSize, codecClass.getSimpleName() + " buffer size from its Configuration");
     int maxBlockSize = bufferSize - CodecUtils.getBlockCompressionOverhead(codecClass.getName(), bufferSize);
     for (boolean compressible : new boolean[] {true, false}) {
       for (int length : new int[] {1, 1000, maxBlockSize - 1, maxBlockSize, maxBlockSize + 1, 5 * bufferSize}) {
