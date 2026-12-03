@@ -825,11 +825,11 @@ public class TestIFile {
   }
 
   /**
-   * A writer given an upper bound of its raw length writes the bytes of an unsized writer, from a
-   * record to several codec blocks, and with values longer than the write buffer.
+   * A writer given an upper bound of its raw length writes the bytes of a writer with the configured
+   * buffer sizes, from a record to several codec blocks, and with values longer than the write buffer.
    */
   @Test
-  public void testSizedWriterWritesUnsizedBytes() throws IOException {
+  public void testWriterSizedToDataWritesConfiguredBytes() throws IOException {
     CompressionCodec snappy = ReflectionUtils.newInstance(SnappyCodec.class, new Configuration(false));
     int codecBufferSize = CodecUtils.getOutputBufferSize(snappy);
     Random random = new Random(0);
@@ -847,16 +847,16 @@ public class TestIFile {
       }
       long maxRawLength = Writer.maxRawLength(records.size(), keyValueBytes);
 
-      ByteArrayOutputStream unsized = new ByteArrayOutputStream();
-      ByteArrayOutputStream sized = new ByteArrayOutputStream();
-      writeRecords(new Writer(null, null, new FSDataOutputStream(unsized, null), null, null, snappy, null, null),
-          records);
-      Writer writer = writeRecords(new Writer(null, null, new FSDataOutputStream(sized, null), null, null, snappy,
-          codecBufferSize, maxRawLength, null, null), records);
+      ByteArrayOutputStream configuredOutput = new ByteArrayOutputStream();
+      ByteArrayOutputStream sizedToDataOutput = new ByteArrayOutputStream();
+      writeRecords(new Writer(null, null, new FSDataOutputStream(configuredOutput, null), null, null, snappy, null,
+          null), records);
+      Writer writer = writeRecords(new Writer(null, null, new FSDataOutputStream(sizedToDataOutput, null), null, null,
+          snappy, codecBufferSize, maxRawLength, null, null), records);
 
       String what = Arrays.toString(shape);
       assertTrue(writer.getRawLength() <= maxRawLength, what);
-      assertArrayEquals(unsized.toByteArray(), sized.toByteArray(), what);
+      assertArrayEquals(configuredOutput.toByteArray(), sizedToDataOutput.toByteArray(), what);
     }
   }
 

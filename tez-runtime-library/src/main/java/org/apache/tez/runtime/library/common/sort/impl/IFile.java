@@ -374,6 +374,9 @@ public final class IFile {
     }
 
     /**
+     * @param codec the codec that compresses the stream, or null to write it uncompressed
+     * @param codecBufferSize {@link CodecUtils#getOutputBufferSize(CompressionCodec)} of the codec,
+     *     or -1 to let the codec create its stream from its Configuration
      * @param streamLength upper bound of the bytes written to the codec or checksum stream (the
      *     header bypasses them), or -1 if unknown
      */
