@@ -380,7 +380,7 @@ public final class IFile {
      * @param streamLength upper bound of the bytes written to the codec or checksum stream (the
      *     header bypasses them), or -1 if unknown
      */
-    void setupOutputStream(CompressionCodec codec, int codecBufferSize, long streamLength) throws IOException {
+    final void setupOutputStream(CompressionCodec codec, int codecBufferSize, long streamLength) throws IOException {
       this.checksumOut = new IFileOutputStream(this.rawOut);
       if (codec != null) {
         this.compressor = CodecUtils.getCompressor(codec);
@@ -424,7 +424,7 @@ public final class IFile {
       this(keySerialization, valSerialization, fs, file, null, null, null, null, null);
     }
 
-    protected void writeHeader(OutputStream outputStream) throws IOException {
+    protected final void writeHeader(OutputStream outputStream) throws IOException {
       if (!headerWritten) {
         outputStream.write(HEADER, 0, HEADER.length - 1);
         outputStream.write((compressOutput) ? (byte) 1 : (byte) 0);
