@@ -178,4 +178,16 @@
     <Bug pattern="DLS_DEAD_LOCAL_STORE"/>
   </Match>
 
+  <!-- Writer is internal, so no untrusted subclass can capture a partially constructed instance -->
+  <Match>
+    <Class name="org.apache.tez.runtime.library.common.sort.impl.IFile$Writer"/>
+    <Bug pattern="CT_CONSTRUCTOR_THROW"/>
+  </Match>
+
+  <!-- A Writer is confined to one thread -->
+  <Match>
+    <Class name="org.apache.tez.runtime.library.common.sort.impl.IFile$Writer"/>
+    <Bug pattern="AT_STALE_THREAD_WRITE_OF_PRIMITIVE"/>
+  </Match>
+
 </FindBugsFilter>
