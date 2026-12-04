@@ -271,8 +271,10 @@ public class UnorderedPartitionedKVWriter extends BaseUnorderedPartitionedKVWrit
 
     int maxThreads = Math.max(2, numBuffers/2);
     //TODO: Make use of TezSharedExecutor later
-    // availableSlots bounds the spills in flight; the queue only absorbs the moment between a spill callback
-    // releasing its slot and its thread returning to the pool, which a SynchronousQueue rejected.
+    // A spill callback runs on its spill thread and releases its availableSlots permit before the thread returns
+    // to the pool, so a spill can be submitted while every thread is still busy: the queue holds it until a
+    // thread is free. A pool with an unbounded queue never grows past its core size, so the core size is
+    // maxThreads. Idle threads exit, so a writer that is never closed doesn't keep any.
     ThreadPoolExecutor executor = new ThreadPoolExecutor(maxThreads, maxThreads,
         60L, TimeUnit.SECONDS,
         new LinkedBlockingQueue<Runnable>(),
@@ -284,10 +286,9 @@ public class UnorderedPartitionedKVWriter extends BaseUnorderedPartitionedKVWrit
             .build()
     );
     executor.allowCoreThreadTimeOut(true);
-    // to restrict submission of more tasks than threads (e.g numBuffers > numThreads)
-    // This is maxThreads - 1, to avoid race between callback thread releasing semaphore and the
-    // thread calling tryAcquire.
-    availableSlots = new Semaphore(maxThreads - 1, true);
+    // Bounds the spills in flight, queued ones included. When no slot is free, filled buffers wait in
+    // filledBuffers and are spilled together later instead of queueing one small spill each.
+    availableSlots = new Semaphore(maxThreads, true);
     spillExecutor = MoreExecutors.listeningDecorator(executor);
     numRecordsPerPartition = new int[numPartitions];
     reportPartitionStats = ReportPartitionStats.fromString(
