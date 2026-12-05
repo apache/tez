@@ -1652,39 +1652,21 @@ public class TestShuffleHandler {
       File taskAttemptDir = new File(taskAttemptDirStr);
 
       assertTrue(dagDir.exists(), "Dag Directory does not exist!");
-      HttpURLConnection conn = (HttpURLConnection) URI.create(baseUrl
-          + "/mapOutput?dagAction=delete&job=job_12345_0001&dag=1").toURL().openConnection();
-      conn.setRequestProperty(ShuffleHeader.HTTP_HEADER_NAME,
-          ShuffleHeader.DEFAULT_HTTP_HEADER_NAME);
-      conn.setRequestProperty(ShuffleHeader.HTTP_HEADER_VERSION,
-          ShuffleHeader.DEFAULT_HTTP_HEADER_VERSION);
-      conn.connect();
-      assertEquals(HttpURLConnection.HTTP_UNAUTHORIZED, conn.getResponseCode(),
+      assertEquals(HttpURLConnection.HTTP_UNAUTHORIZED, getResponseCode(baseUrl
+          + "/mapOutput?dagAction=delete&job=job_12345_0001&dag=1"),
           "Unauthenticated dag delete should return 401");
       assertTrue(dagDir.exists(), "Dag Directory should NOT have been deleted after unauthenticated request");
 
-      conn = (HttpURLConnection) URI.create(baseUrl
-          + "/mapOutput?vertexAction=delete&job=job_12345_0001&dag=1&vertex=00").toURL().openConnection();
-      conn.setRequestProperty(ShuffleHeader.HTTP_HEADER_NAME,
-          ShuffleHeader.DEFAULT_HTTP_HEADER_NAME);
-      conn.setRequestProperty(ShuffleHeader.HTTP_HEADER_VERSION,
-          ShuffleHeader.DEFAULT_HTTP_HEADER_VERSION);
-      conn.connect();
-      assertEquals(HttpURLConnection.HTTP_UNAUTHORIZED, conn.getResponseCode(),
+      assertEquals(HttpURLConnection.HTTP_UNAUTHORIZED, getResponseCode(baseUrl
+          + "/mapOutput?vertexAction=delete&job=job_12345_0001&dag=1&vertex=00"),
           "Unauthenticated vertex delete should return 401");
       assertTrue(dagDir.exists(),
           "Dag Directory should NOT have been deleted after unauthenticated vertex delete request");
 
       assertTrue(taskAttemptDir.exists(), "Task Attempt Directory does not exist!");
-      conn = (HttpURLConnection) URI.create(baseUrl
+      assertEquals(HttpURLConnection.HTTP_UNAUTHORIZED, getResponseCode(baseUrl
           + "/mapOutput?taskAttemptAction=delete&job=job_12345_0001&dag=1&map="
-          + appAttemptId).toURL().openConnection();
-      conn.setRequestProperty(ShuffleHeader.HTTP_HEADER_NAME,
-          ShuffleHeader.DEFAULT_HTTP_HEADER_NAME);
-      conn.setRequestProperty(ShuffleHeader.HTTP_HEADER_VERSION,
-          ShuffleHeader.DEFAULT_HTTP_HEADER_VERSION);
-      conn.connect();
-      assertEquals(HttpURLConnection.HTTP_UNAUTHORIZED, conn.getResponseCode(),
+          + appAttemptId),
           "Unauthenticated task attempt delete should return 401");
       assertTrue(taskAttemptDir.exists(),
           "Task Attempt Directory should NOT have been deleted after unauthenticated request");
@@ -1808,6 +1790,126 @@ public class TestShuffleHandler {
       uri = uri.concat("&map=attempt_12345_1_m_" + i + "_0");
     }
     return new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, uri);
+  }
+
+  /** Traversal-shaped dag/vertex/map params must be rejected. */
+  @Test
+  @Timeout(value = 10000, unit = TimeUnit.MILLISECONDS)
+  public void testTraversalInDagVertexMapIsRejected() throws Exception {
+    try (ShuffleHandler shuffleHandler = startShuffleHandlerForValidationTest()) {
+      String base = "http://127.0.0.1:"
+          + shuffleHandler.getConfig().get(ShuffleHandler.SHUFFLE_PORT_CONFIG_KEY);
+
+      // Must survive every attempt below.
+      File outside = new File(TEST_DIR, "outside.txt");
+      try (FileOutputStream out = new FileOutputStream(outside)) {
+        out.write("keep me\n".getBytes());
+      }
+      assertTrue(outside.exists());
+
+      // Traversing dag: must 400, must not delete.
+      String badDag = URI.create("http:///a").resolve(
+          "?dagAction=delete&job=job_12345_0001&dag=1/../../..").getRawQuery();
+      assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, getResponseCode(base + "/mapOutput?" + badDag),
+          "Expected 400 for traversing dag");
+      assertTrue(outside.exists(), "outside.txt must not be deleted by a traversing dag delete");
+
+      // Traversing vertex: must 400, must not delete.
+      assertEquals(HttpURLConnection.HTTP_BAD_REQUEST,
+          getResponseCode(base + "/mapOutput?vertexAction=delete&job=job_12345_0001&dag=1&vertex=00/../"),
+          "Expected 400 for traversing vertex");
+      assertTrue(outside.exists(), "outside.txt must not be deleted by a traversing vertex delete");
+
+      // Traversing map: must 400.
+      assertEquals(HttpURLConnection.HTTP_BAD_REQUEST,
+          getResponseCode(base + "/mapOutput?job=job_12345_0001&dag=1&reduce=1&map="
+              + "attempt_12345_1_m_1_0/../../../etc"),
+          "Expected 400 for traversing map");
+
+      // Cross-tenant traversal via map: must 400.
+      assertEquals(HttpURLConnection.HTTP_BAD_REQUEST,
+          getResponseCode(base + "/mapOutput?job=job_12345_0001&dag=1&reduce=1&map="
+              + "../../../../../../usercache/victim/appcache/"
+              + "application_9999_0001/dag_1/output/attempt_victim_0001"),
+          "Expected 400 for cross-tenant traversal in map");
+
+      // Comma-joined benign+traversal: whole request must be rejected.
+      assertEquals(HttpURLConnection.HTTP_BAD_REQUEST,
+          getResponseCode(base + "/mapOutput?job=job_12345_0001&dag=1&reduce=1&map="
+              + "attempt_12345_1_m_1_0,../../../etc/passwd"),
+          "Expected 400 for comma-joined benign+traversal map");
+
+      // Traversing taskAttempt delete: must 400, must not delete.
+      assertEquals(HttpURLConnection.HTTP_BAD_REQUEST,
+          getResponseCode(base + "/mapOutput?taskAttemptAction=delete&job=job_12345_0001&dag=1&map=../"),
+          "Expected 400 for traversing taskAttempt delete");
+      assertTrue(outside.exists(), "outside.txt must not be deleted by a traversing taskAttempt delete");
+    } finally {
+      FileUtil.fullyDelete(TEST_DIR);
+    }
+  }
+
+  /** Repeated dag/vertex is ambiguous (only the first is read) — reject it. */
+  @Test
+  @Timeout(value = 10000, unit = TimeUnit.MILLISECONDS)
+  public void testDuplicateDagOrVertexParamIsRejected() throws Exception {
+    try (ShuffleHandler shuffleHandler = startShuffleHandlerForValidationTest()) {
+      String base = "http://127.0.0.1:"
+          + shuffleHandler.getConfig().get(ShuffleHandler.SHUFFLE_PORT_CONFIG_KEY);
+
+      // Duplicate dag: benign first, hostile second.
+      assertEquals(HttpURLConnection.HTTP_BAD_REQUEST,
+          getResponseCode(base + "/mapOutput?dagAction=delete&job=job_12345_0001&dag=1&dag=../evil"),
+          "Expected 400 for duplicate dag");
+
+      // Duplicate vertex.
+      assertEquals(HttpURLConnection.HTTP_BAD_REQUEST,
+          getResponseCode(base + "/mapOutput?vertexAction=delete&job=job_12345_0001&dag=1"
+              + "&vertex=1&vertex=../evil"),
+          "Expected 400 for duplicate vertex");
+    } finally {
+      FileUtil.fullyDelete(TEST_DIR);
+    }
+  }
+
+  /**
+   * Starts a ShuffleHandler with request verification disabled and a registered application,
+   * so that tests can exercise the query-parameter validation in isolation.
+   */
+  private ShuffleHandler startShuffleHandlerForValidationTest() throws Exception {
+    Configuration conf = getInitialConf();
+    conf.setInt(ShuffleHandler.MAX_SHUFFLE_CONNECTIONS, 3);
+    conf.set(CommonConfigurationKeysPublic.HADOOP_SECURITY_AUTHENTICATION, "simple");
+    UserGroupInformation.setConfiguration(conf);
+    conf.set(YarnConfiguration.NM_LOCAL_DIRS, TEST_DIR.getAbsolutePath());
+    ApplicationId appId = ApplicationId.newInstance(12345, 1);
+    String appAttemptId = "attempt_12345_1_m_1_0";
+    String user = "randomUser";
+    List<File> fileMap = new ArrayList<>();
+    createShuffleHandlerFiles(TEST_DIR, user, appId.toString(), appAttemptId, conf, fileMap);
+    // Skip auth so that only param validation can reject the request.
+    ShuffleHandler shuffleHandler = getShuffleHandlerWithNoVerify();
+    shuffleHandler.init(conf);
+    shuffleHandler.start();
+    DataOutputBuffer outputBuffer = new DataOutputBuffer();
+    Token<JobTokenIdentifier> jt = new Token<>("identifier".getBytes(),
+        "password".getBytes(), new Text(user), new Text("shuffleService"));
+    jt.write(outputBuffer);
+    shuffleHandler.initializeApplication(new ApplicationInitializationContext(user, appId,
+        ByteBuffer.wrap(outputBuffer.getData(), 0, outputBuffer.getLength())));
+    return shuffleHandler;
+  }
+
+  private static int getResponseCode(String url) throws IOException {
+    HttpURLConnection conn = (HttpURLConnection) URI.create(url).toURL().openConnection();
+    conn.setRequestProperty(ShuffleHeader.HTTP_HEADER_NAME, ShuffleHeader.DEFAULT_HTTP_HEADER_NAME);
+    conn.setRequestProperty(ShuffleHeader.HTTP_HEADER_VERSION, ShuffleHeader.DEFAULT_HTTP_HEADER_VERSION);
+    conn.connect();
+    try {
+      return conn.getResponseCode();
+    } finally {
+      conn.disconnect();
+    }
   }
 
   @Test
