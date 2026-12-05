@@ -1093,24 +1093,13 @@ public class ShuffleHandler extends AuxiliaryService {
       if (!validateShufflePathParams(ctx, dagIdQ, vertexIdQ)) {
         return;
       }
-      if (isDeleteRequest) {
-        try {
-          verifyRequest(jobQ.get(0), ctx, request, new DefaultHttpResponse(HTTP_1_1, OK),
-              URI.create("http://:" + this.port + request.uri()).toURL());
-        } catch (IOException e) {
-          LOG.warn("Shuffle delete request authentication failure ", e);
-          sendError(ctx, e.getMessage(), UNAUTHORIZED);
-          return;
-        }
-      }
-      // If the request is for Dag Deletion, process the request and send OK.
-      if (deleteDagDirectories(ctx.channel(), dagCompletedQ, jobQ, dagIdQ))  {
+      if (isDeleteRequest && !verifyDeleteRequest(ctx, request, jobQ.get(0))) {
         return;
       }
-      if (deleteVertexDirectories(ctx.channel(), vertexCompletedQ, jobQ, dagIdQ, vertexIdQ)) {
-        return;
-      }
-      if (deleteTaskAttemptDirectories(ctx.channel(), taskAttemptFailedQ, jobQ, dagIdQ, mapIds)) {
+      // If the request is for Dag/Vertex/TaskAttempt deletion, process the request and send OK.
+      if (deleteDagDirectories(ctx.channel(), dagCompletedQ, jobQ, dagIdQ)
+          || deleteVertexDirectories(ctx.channel(), vertexCompletedQ, jobQ, dagIdQ, vertexIdQ)
+          || deleteTaskAttemptDirectories(ctx.channel(), taskAttemptFailedQ, jobQ, dagIdQ, mapIds)) {
         return;
       }
 
@@ -1185,6 +1174,21 @@ public class ShuffleHandler extends AuxiliaryService {
         if(nextMap == null) {
           return;
         }
+      }
+    }
+
+    /**
+     * Authenticate a delete request. Returns false and sends a 401 on failure.
+     */
+    private boolean verifyDeleteRequest(ChannelHandlerContext ctx, HttpRequest request, String jobId) {
+      try {
+        verifyRequest(jobId, ctx, request, new DefaultHttpResponse(HTTP_1_1, OK),
+            URI.create("http://:" + this.port + request.uri()).toURL());
+        return true;
+      } catch (IOException e) {
+        LOG.warn("Shuffle delete request authentication failure ", e);
+        sendError(ctx, e.getMessage(), UNAUTHORIZED);
+        return false;
       }
     }
 
