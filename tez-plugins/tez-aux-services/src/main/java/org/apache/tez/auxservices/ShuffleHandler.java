@@ -42,7 +42,6 @@ import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -182,6 +181,11 @@ public class ShuffleHandler extends AuxiliaryService {
 
   private static final String DATA_FILE_NAME = "file.out";
   private static final String INDEX_FILE_NAME = "file.out.index";
+
+  // Whitelist patterns for query-param ids concatenated into filesystem paths.
+  private static final Pattern DAG_ID_PATTERN = Pattern.compile("[0-9]+");
+  private static final Pattern VERTEX_ID_PATTERN = Pattern.compile("[0-9]+");
+  private static final Pattern ATTEMPT_ID_PATTERN = Pattern.compile("attempt_[A-Za-z0-9_]+");
 
   private int port;
   private NioEventLoopGroup bossGroup;
@@ -948,6 +952,11 @@ public class ShuffleHandler extends AuxiliaryService {
         @Override
         public AttemptPathInfo load(AttemptPathIdentifier key) throws
             Exception {
+          // Backstop against traversal via the "map" param.
+          if (key.attemptId == null
+              || !ATTEMPT_ID_PATTERN.matcher(key.attemptId).matches()) {
+            throw new IOException("Invalid attempt id: " + key.attemptId);
+          }
           String base = getBaseLocation(key.jobId, key.dagId, key.user);
           String attemptBase = base + key.attemptId;
           Path indexFileName = getAuxiliaryLocalPathHandler()
@@ -976,7 +985,13 @@ public class ShuffleHandler extends AuxiliaryService {
       }
       final List<String> ret = new ArrayList<>();
       for (String s : mapq) {
-        Collections.addAll(ret, s.split(","));
+        for (String mapId : s.split(",")) {
+          // Self-defending sink: reject values that could escape the output dir.
+          if (!ATTEMPT_ID_PATTERN.matcher(mapId).matches()) {
+            throw new IllegalArgumentException("Invalid mapId: " + mapId);
+          }
+          ret.add(mapId);
+        }
       }
       return ret;
     }
@@ -1044,7 +1059,13 @@ public class ShuffleHandler extends AuxiliaryService {
         keepAliveParam = Boolean.parseBoolean(keepAliveList.get(0));
         LOG.debug("KeepAliveParam : {} : {}", keepAliveList, keepAliveParam);
       }
-      final List<String> mapIds = splitMaps(q.get("map"));
+      final List<String> mapIds;
+      try {
+        mapIds = splitMaps(q.get("map"));
+      } catch (IllegalArgumentException e) {
+        sendError(ctx, e.getMessage(), BAD_REQUEST);
+        return;
+      }
       final Range reduceRange = splitReduces(q.get("reduce"));
       final List<String> jobQ = q.get("job");
       final List<String> dagIdQ = q.get("dag");
@@ -1068,24 +1089,17 @@ public class ShuffleHandler extends AuxiliaryService {
         sendError(ctx, "Too many job/reduce parameters", BAD_REQUEST);
         return;
       }
-      if (isDeleteRequest) {
-        try {
-          verifyRequest(jobQ.get(0), ctx, request, new DefaultHttpResponse(HTTP_1_1, OK),
-              URI.create("http://:" + this.port + request.uri()).toURL());
-        } catch (IOException e) {
-          LOG.warn("Shuffle delete request authentication failure ", e);
-          sendError(ctx, e.getMessage(), UNAUTHORIZED);
-          return;
-        }
-      }
-      // If the request is for Dag Deletion, process the request and send OK.
-      if (deleteDagDirectories(ctx.channel(), dagCompletedQ, jobQ, dagIdQ))  {
+      // Reject traversal-shaped params before any file access.
+      if (!validateShufflePathParams(ctx, dagIdQ, vertexIdQ)) {
         return;
       }
-      if (deleteVertexDirectories(ctx.channel(), vertexCompletedQ, jobQ, dagIdQ, vertexIdQ)) {
+      if (isDeleteRequest && !verifyDeleteRequest(ctx, request, jobQ.get(0))) {
         return;
       }
-      if (deleteTaskAttemptDirectories(ctx.channel(), taskAttemptFailedQ, jobQ, dagIdQ, mapIds)) {
+      // If the request is for Dag/Vertex/TaskAttempt deletion, process the request and send OK.
+      if (deleteDagDirectories(ctx.channel(), dagCompletedQ, jobQ, dagIdQ)
+          || deleteVertexDirectories(ctx.channel(), vertexCompletedQ, jobQ, dagIdQ, vertexIdQ)
+          || deleteTaskAttemptDirectories(ctx.channel(), taskAttemptFailedQ, jobQ, dagIdQ, mapIds)) {
         return;
       }
 
@@ -1163,8 +1177,57 @@ public class ShuffleHandler extends AuxiliaryService {
       }
     }
 
+    /**
+     * Authenticate a delete request. Returns false and sends a 401 on failure.
+     */
+    private boolean verifyDeleteRequest(ChannelHandlerContext ctx, HttpRequest request, String jobId) {
+      try {
+        verifyRequest(jobId, ctx, request, new DefaultHttpResponse(HTTP_1_1, OK),
+            URI.create("http://:" + this.port + request.uri()).toURL());
+        return true;
+      } catch (IOException e) {
+        LOG.warn("Shuffle delete request authentication failure ", e);
+        sendError(ctx, e.getMessage(), UNAUTHORIZED);
+        return false;
+      }
+    }
+
     private boolean isNullOrEmpty(List<String> entries) {
       return entries == null || entries.isEmpty();
+    }
+
+    /**
+     * Validate the {@code dag} and {@code vertex} params: each must be a
+     * plain integer and appear at most once. Duplicates are rejected because
+     * only the first value is read downstream. Returns false and closes the
+     * request with a 400 on failure. The {@code map} param is validated in
+     * {@link #splitMaps(List)}.
+     */
+    private boolean validateShufflePathParams(ChannelHandlerContext ctx,
+        List<String> dagIdQ, List<String> vertexIdQ) {
+      if (dagIdQ != null && !dagIdQ.isEmpty()) {
+        if (dagIdQ.size() > 1) {
+          sendError(ctx, "Duplicate dag parameter", BAD_REQUEST);
+          return false;
+        }
+        String dagId = dagIdQ.get(0);
+        if (dagId == null || !DAG_ID_PATTERN.matcher(dagId).matches()) {
+          sendError(ctx, "Bad dag parameter", BAD_REQUEST);
+          return false;
+        }
+      }
+      if (vertexIdQ != null && !vertexIdQ.isEmpty()) {
+        if (vertexIdQ.size() > 1) {
+          sendError(ctx, "Duplicate vertex parameter", BAD_REQUEST);
+          return false;
+        }
+        String vertexId = vertexIdQ.get(0);
+        if (vertexId == null || !VERTEX_ID_PATTERN.matcher(vertexId).matches()) {
+          sendError(ctx, "Bad vertex parameter", BAD_REQUEST);
+          return false;
+        }
+      }
+      return true;
     }
 
     private boolean notEmptyAndContains(List<String> entries, String key) {
@@ -1321,6 +1384,12 @@ public class ShuffleHandler extends AuxiliaryService {
      * Delete shuffle data in task directories belonging to a vertex.
      */
     private void deleteTaskDirsOfVertex(String jobId, String dagId, String vertexId, String user) throws IOException {
+      // vertexId is spliced into the file-name prefix used to select which
+      // task attempt directories to delete. Constrain it to digits so the
+      // prefix cannot expand into an unrelated match.
+      if (vertexId == null || !VERTEX_ID_PATTERN.matcher(vertexId).matches()) {
+        throw new IllegalArgumentException("Invalid vertexId: " + vertexId);
+      }
       String baseStr = getBaseLocation(jobId, dagId, user);
       FileContext lfc = FileContext.getLocalFSFileContext();
       for(Path dagPath : getAuxiliaryLocalPathHandler().getAllLocalPathsForRead(baseStr)) {
@@ -1342,6 +1411,12 @@ public class ShuffleHandler extends AuxiliaryService {
 
     private String getDagLocation(String jobId, String dagId, String user) {
       final JobID jobID = JobID.forName(jobId);
+      // dagId comes straight from an HTTP query parameter. Reject anything
+      // that is not a plain integer so a value like "1/../../other" cannot
+      // escape the appcache/<appId> directory below.
+      if (dagId == null || !DAG_ID_PATTERN.matcher(dagId).matches()) {
+        throw new IllegalArgumentException("Invalid dagId: " + dagId);
+      }
       final ApplicationId appID =
           ApplicationId.newInstance(Long.parseLong(jobID.getJtIdentifier()),
               jobID.getId());
