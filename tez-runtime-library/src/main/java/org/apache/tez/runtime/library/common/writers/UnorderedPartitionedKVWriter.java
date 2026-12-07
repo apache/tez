@@ -555,7 +555,7 @@ public class UnorderedPartitionedKVWriter extends BaseUnorderedPartitionedKVWrit
           new ArrayList<WrappedBuffer>(filledBuffers), codec, spilledRecordsCounter,
           spillNumber));
       filledBuffers.clear();
-      Futures.addCallback(future, new SpillCallback(spillNumber), spillCallbackExecutor());
+      Futures.addCallback(future, new SpillCallback(spillNumber), getSpillCallbackExecutor());
       // Update once per buffer (instead of every record)
       updateTezCountersAndNotify();
       return true;
@@ -1508,7 +1508,7 @@ public class UnorderedPartitionedKVWriter extends BaseUnorderedPartitionedKVWrit
   }
 
   @VisibleForTesting
-  Executor spillCallbackExecutor() {
+  Executor getSpillCallbackExecutor() {
     return GuavaShim.directExecutor();
   }
 

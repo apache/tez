@@ -1157,7 +1157,7 @@ public class TestUnorderedPartitionedKVWriter {
         4 * 4096L) {
       // The writer asks for the callback executor right after each spill it submitted.
       @Override
-      Executor spillCallbackExecutor() {
+      Executor getSpillCallbackExecutor() {
         if (busySpillThreads.get() == spillThreads) {
           releaseSpillThreads.countDown();
         }
