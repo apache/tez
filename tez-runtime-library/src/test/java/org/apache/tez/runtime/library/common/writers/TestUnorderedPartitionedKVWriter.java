@@ -32,6 +32,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -50,15 +51,12 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletionService;
-import java.util.concurrent.ExecutorCompletionService;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import org.apache.hadoop.conf.Configurable;
@@ -76,6 +74,7 @@ import org.apache.hadoop.io.Writable;
 import org.apache.hadoop.io.compress.CompressionCodec;
 import org.apache.hadoop.io.compress.DefaultCodec;
 import org.apache.hadoop.yarn.api.records.ApplicationId;
+import org.apache.tez.common.GuavaShim;
 import org.apache.tez.common.TezCommonUtils;
 import org.apache.tez.common.TezRuntimeFrameworkConfigs;
 import org.apache.tez.common.TezUtilsInternal;
@@ -117,6 +116,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
 import org.roaringbitmap.RoaringBitmap;
@@ -1122,55 +1122,58 @@ public class TestUnorderedPartitionedKVWriter {
   }
 
   /**
-   * With final merge off, a spill's callback adds the spill's event to the events of close() on the spill thread.
-   * Many small buffers keep many spills in flight, and 128 partitions make each spill slower, so several callbacks
-   * finish at once: no spill may be rejected, and close() must return one event per spill. The writers run 4 at a
-   * time to make that more frequent. The test stops at the first writer that fails or doesn't finish.
+   * A spill callback gives back its slot before its spill thread returns to the pool, so the writer can submit the
+   * next spill while every spill thread is still busy. The test keeps each spill thread busy after its callback until
+   * the writer has submitted a spill while all of them were: that spill must be queued, not rejected.
    */
   @Test
-  @Timeout(value = 180, unit = TimeUnit.SECONDS)
-  public void testConcurrentSpillsWithFinalMergeDisabled() throws Exception {
+  @Timeout(value = 60, unit = TimeUnit.SECONDS)
+  public void testSpillSubmittedWhileAllSpillThreadsBusy() throws Exception {
     setupInit(false, ReportPartitionStats.NONE);
-    int numWriters = 24;
-    ExecutorService pool = Executors.newFixedThreadPool(4);
-    try {
-      CompletionService<Void> writers = new ExecutorCompletionService<>(pool);
-      IntStream.range(0, numWriters).forEach(id -> writers.submit(() -> {
-        writeWithConcurrentSpills(id);
-        return null;
-      }));
-      for (int i = 0; i < numWriters; i++) {
-        Future<Void> finished = writers.poll(60, TimeUnit.SECONDS);
-        assertNotNull(finished, "no writer finished in 60 s");
-        finished.get();
-      }
-    } finally {
-      pool.shutdownNow();
-    }
-  }
-
-  private void writeWithConcurrentSpills(int writer) throws IOException, InterruptedException {
     OutputContext outputContext = createMockOutputContext(new TezCounters(), ApplicationId.newInstance(10000000, 1),
         UUID.randomUUID().toString(), TezConfiguration.TEZ_AM_SHUFFLE_AUXILIARY_SERVICE_ID_DEFAULT);
     Configuration conf = createConfiguration(outputContext, IntWritable.class, LongWritable.class, false, 4096);
     conf.setBoolean(TezRuntimeConfiguration.TEZ_RUNTIME_ENABLE_FINAL_MERGE_IN_OUTPUT, false);
     conf.setBoolean(TezRuntimeConfiguration.TEZ_RUNTIME_PIPELINED_SHUFFLE_ENABLED, false);
-    // 64 buffers of 4 KiB: 32 spill threads
-    UnorderedPartitionedKVWriter kvWriter = new UnorderedPartitionedKVWriterForTest(outputContext, conf, 128,
-        64 * 4096L);
-    IntWritable key = new IntWritable();
-    LongWritable value = new LongWritable();
-    for (int i = 0; i < 100_000; i++) {
-      key.set(i);
-      value.set(i);
-      kvWriter.write(key, value);
-    }
-    List<Event> events = kvWriter.close();
+    int spillThreads = 2; // 4 buffers of 4 KiB
 
-    assertFalse(events.contains(null), "writer " + writer + ": a null event");
-    assertEquals(kvWriter.numSpills.get(), events.stream().filter(CompositeDataMovementEvent.class::isInstance)
-        .count(), "writer " + writer + ": spill events");
-    localFs.delete(new Path(outputContext.getWorkDirs()[0]), true);
+    Thread writerThread = Thread.currentThread();
+    AtomicInteger busySpillThreads = new AtomicInteger();
+    CountDownLatch releaseSpillThreads = new CountDownLatch(1);
+    Executor callbackExecutor = callback -> {
+      // A spill that finished before the writer asked for the executor has its callback run on the writer thread.
+      if (Thread.currentThread() == writerThread) {
+        callback.run();
+        return;
+      }
+      // Counted before the callback gives back the slot, so the writer's next submit sees this thread as busy.
+      busySpillThreads.incrementAndGet();
+      callback.run();
+      try {
+        releaseSpillThreads.await();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    };
+    try (MockedStatic<GuavaShim> guava = mockStatic(GuavaShim.class)) {
+      // The writer asks for the callback executor right after each spill it submitted.
+      guava.when(GuavaShim::directExecutor).thenAnswer(invocation -> {
+        if (busySpillThreads.get() == spillThreads) {
+          releaseSpillThreads.countDown();
+        }
+        return callbackExecutor;
+      });
+      UnorderedPartitionedKVWriter kvWriter = new UnorderedPartitionedKVWriterForTest(outputContext, conf, 10,
+          4 * 4096L);
+      for (int i = 0; i < 2000; i++) {
+        kvWriter.write(new IntWritable(i), new LongWritable(i));
+      }
+      kvWriter.close();
+
+      assertEquals(0, releaseSpillThreads.getCount(), "no spill was submitted while all spill threads were busy");
+    } finally {
+      releaseSpillThreads.countDown();
+    }
   }
 
   @SuppressWarnings("unchecked")
