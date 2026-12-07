@@ -30,6 +30,7 @@ import java.util.BitSet;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Executor;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -554,7 +555,7 @@ public class UnorderedPartitionedKVWriter extends BaseUnorderedPartitionedKVWrit
           new ArrayList<WrappedBuffer>(filledBuffers), codec, spilledRecordsCounter,
           spillNumber));
       filledBuffers.clear();
-      Futures.addCallback(future, new SpillCallback(spillNumber), GuavaShim.directExecutor());
+      Futures.addCallback(future, new SpillCallback(spillNumber), spillCallbackExecutor());
       // Update once per buffer (instead of every record)
       updateTezCountersAndNotify();
       return true;
@@ -1504,6 +1505,11 @@ public class UnorderedPartitionedKVWriter extends BaseUnorderedPartitionedKVWrit
   @VisibleForTesting
   String getHost() {
     return outputContext.getExecutionContext().getHostName();
+  }
+
+  @VisibleForTesting
+  Executor spillCallbackExecutor() {
+    return GuavaShim.directExecutor();
   }
 
   @VisibleForTesting

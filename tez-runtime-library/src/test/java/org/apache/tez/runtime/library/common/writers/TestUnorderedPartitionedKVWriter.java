@@ -32,7 +32,6 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -74,7 +73,6 @@ import org.apache.hadoop.io.Writable;
 import org.apache.hadoop.io.compress.CompressionCodec;
 import org.apache.hadoop.io.compress.DefaultCodec;
 import org.apache.hadoop.yarn.api.records.ApplicationId;
-import org.apache.tez.common.GuavaShim;
 import org.apache.tez.common.TezCommonUtils;
 import org.apache.tez.common.TezRuntimeFrameworkConfigs;
 import org.apache.tez.common.TezUtilsInternal;
@@ -116,7 +114,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
-import org.mockito.MockedStatic;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
 import org.roaringbitmap.RoaringBitmap;
@@ -1135,7 +1132,6 @@ public class TestUnorderedPartitionedKVWriter {
     Configuration conf = createConfiguration(outputContext, IntWritable.class, LongWritable.class, false, 4096);
     conf.setBoolean(TezRuntimeConfiguration.TEZ_RUNTIME_ENABLE_FINAL_MERGE_IN_OUTPUT, false);
     conf.setBoolean(TezRuntimeConfiguration.TEZ_RUNTIME_PIPELINED_SHUFFLE_ENABLED, false);
-    int spillThreads = 2; // 4 buffers of 4 KiB
 
     Thread writerThread = Thread.currentThread();
     AtomicInteger busySpillThreads = new AtomicInteger();
@@ -1155,22 +1151,24 @@ public class TestUnorderedPartitionedKVWriter {
         Thread.currentThread().interrupt();
       }
     };
-    try (MockedStatic<GuavaShim> guava = mockStatic(GuavaShim.class)) {
+    // Memory for 4 buffers at the 4096-byte buffer limit above gives the writer max(2, 4 / 2) = 2 spill threads.
+    int spillThreads = 2;
+    UnorderedPartitionedKVWriter kvWriter = new UnorderedPartitionedKVWriterForTest(outputContext, conf, 10,
+        4 * 4096L) {
       // The writer asks for the callback executor right after each spill it submitted.
-      guava.when(GuavaShim::directExecutor).thenAnswer(invocation -> {
+      @Override
+      Executor spillCallbackExecutor() {
         if (busySpillThreads.get() == spillThreads) {
           releaseSpillThreads.countDown();
         }
         return callbackExecutor;
-      });
-      UnorderedPartitionedKVWriter kvWriter = new UnorderedPartitionedKVWriterForTest(outputContext, conf, 10,
-          4 * 4096L);
-      for (int i = 0; i < 2000; i++) {
-        kvWriter.write(new IntWritable(i), new LongWritable(i));
+      }
+    };
+    try {
+      while (releaseSpillThreads.getCount() > 0) {
+        kvWriter.write(new IntWritable(0), new LongWritable(0));
       }
       kvWriter.close();
-
-      assertEquals(0, releaseSpillThreads.getCount(), "no spill was submitted while all spill threads were busy");
     } finally {
       releaseSpillThreads.countDown();
     }
