@@ -50,7 +50,10 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -105,6 +108,7 @@ import com.google.protobuf.ByteString;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -130,7 +134,6 @@ public class TestUnorderedPartitionedKVWriter {
 
   private boolean shouldCompress;
   private ReportPartitionStats reportPartitionStats;
-  private Configuration defaultConf = new Configuration();
 
   public void setupInit(boolean shouldCompress, ReportPartitionStats reportPartitionStats) {
     this.shouldCompress = shouldCompress;
@@ -169,9 +172,8 @@ public class TestUnorderedPartitionedKVWriter {
     ApplicationId appId = ApplicationId.newInstance(10000000, 1);
     TezCounters counters = new TezCounters();
     String uniqueId = UUID.randomUUID().toString();
-    String auxiliaryService = defaultConf.get(TezConfiguration.TEZ_AM_SHUFFLE_AUXILIARY_SERVICE_ID,
+    OutputContext outputContext = createMockOutputContext(counters, appId, uniqueId,
         TezConfiguration.TEZ_AM_SHUFFLE_AUXILIARY_SERVICE_ID_DEFAULT);
-    OutputContext outputContext = createMockOutputContext(counters, appId, uniqueId, auxiliaryService);
 
     final int maxSingleBufferSizeBytes = 2047;
     final long sizePerBuffer = maxSingleBufferSizeBytes - 64 - maxSingleBufferSizeBytes % 4;
@@ -514,9 +516,8 @@ public class TestUnorderedPartitionedKVWriter {
     TezCounters counters = new TezCounters();
     String uniqueId = UUID.randomUUID().toString();
     int dagId = 1;
-    String auxiliaryService = defaultConf.get(TezConfiguration.TEZ_AM_SHUFFLE_AUXILIARY_SERVICE_ID,
+    OutputContext outputContext = createMockOutputContext(counters, appId, uniqueId,
         TezConfiguration.TEZ_AM_SHUFFLE_AUXILIARY_SERVICE_ID_DEFAULT);
-    OutputContext outputContext = createMockOutputContext(counters, appId, uniqueId, auxiliaryService);
     Random random = new Random();
 
     Configuration conf = createConfiguration(outputContext, Text.class, Text.class, shouldCompress,
@@ -845,9 +846,8 @@ public class TestUnorderedPartitionedKVWriter {
     TezCounters counters = new TezCounters();
     String uniqueId = UUID.randomUUID().toString();
     int dagId = 1;
-    String auxiliaryService = defaultConf.get(TezConfiguration.TEZ_AM_SHUFFLE_AUXILIARY_SERVICE_ID,
+    OutputContext outputContext = createMockOutputContext(counters, appId, uniqueId,
         TezConfiguration.TEZ_AM_SHUFFLE_AUXILIARY_SERVICE_ID_DEFAULT);
-    OutputContext outputContext = createMockOutputContext(counters, appId, uniqueId, auxiliaryService);
 
     Configuration conf = createConfiguration(outputContext, IntWritable.class, LongWritable.class,
         shouldCompress, -1);
@@ -1118,6 +1118,62 @@ public class TestUnorderedPartitionedKVWriter {
     baseTestWithFinalMergeDisabled(200, 10, Sets.newHashSet(2, 5), shouldCompress);
   }
 
+  /**
+   * A spill callback gives back its slot before its spill thread returns to the pool, so the writer can submit the
+   * next spill while every spill thread is still busy. The test keeps each spill thread busy after its callback until
+   * the writer has submitted a spill while all of them were: that spill must be queued, not rejected.
+   */
+  @Test
+  @Timeout(value = 60, unit = TimeUnit.SECONDS)
+  public void testSpillSubmittedWhileAllSpillThreadsBusy() throws Exception {
+    setupInit(false, ReportPartitionStats.NONE);
+    OutputContext outputContext = createMockOutputContext(new TezCounters(), ApplicationId.newInstance(10000000, 1),
+        UUID.randomUUID().toString(), TezConfiguration.TEZ_AM_SHUFFLE_AUXILIARY_SERVICE_ID_DEFAULT);
+    Configuration conf = createConfiguration(outputContext, IntWritable.class, LongWritable.class, false, 4096);
+    conf.setBoolean(TezRuntimeConfiguration.TEZ_RUNTIME_ENABLE_FINAL_MERGE_IN_OUTPUT, false);
+    conf.setBoolean(TezRuntimeConfiguration.TEZ_RUNTIME_PIPELINED_SHUFFLE_ENABLED, false);
+
+    Thread writerThread = Thread.currentThread();
+    AtomicInteger busySpillThreads = new AtomicInteger();
+    CountDownLatch releaseSpillThreads = new CountDownLatch(1);
+    Executor callbackExecutor = callback -> {
+      // A spill that finished before the writer asked for the executor has its callback run on the writer thread.
+      if (Thread.currentThread() == writerThread) {
+        callback.run();
+        return;
+      }
+      // Counted before the callback gives back the slot, so the writer's next submit sees this thread as busy.
+      busySpillThreads.incrementAndGet();
+      callback.run();
+      try {
+        releaseSpillThreads.await();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    };
+    // Memory for 4 buffers at the 4096-byte buffer limit above gives the writer max(2, 4 / 2) = 2 spill threads.
+    int spillThreads = 2;
+    UnorderedPartitionedKVWriter kvWriter = new UnorderedPartitionedKVWriterForTest(outputContext, conf, 10,
+        4 * 4096L) {
+      // The writer asks for the callback executor right after each spill it submitted.
+      @Override
+      Executor getSpillCallbackExecutor() {
+        if (busySpillThreads.get() == spillThreads) {
+          releaseSpillThreads.countDown();
+        }
+        return callbackExecutor;
+      }
+    };
+    try {
+      while (releaseSpillThreads.getCount() > 0) {
+        kvWriter.write(new IntWritable(0), new LongWritable(0));
+      }
+      kvWriter.close();
+    } finally {
+      releaseSpillThreads.countDown();
+    }
+  }
+
   @SuppressWarnings("unchecked")
   private void baseTestWithFinalMergeDisabled(int numRecords, int numPartitions,
       Set<Integer> skippedPartitions, boolean shouldCompress) throws IOException, InterruptedException {
@@ -1127,9 +1183,8 @@ public class TestUnorderedPartitionedKVWriter {
     TezCounters counters = new TezCounters();
     String uniqueId = UUID.randomUUID().toString();
     int dagId = 1;
-    String auxiliaryService = defaultConf.get(TezConfiguration.TEZ_AM_SHUFFLE_AUXILIARY_SERVICE_ID,
+    OutputContext outputContext = createMockOutputContext(counters, appId, uniqueId,
         TezConfiguration.TEZ_AM_SHUFFLE_AUXILIARY_SERVICE_ID_DEFAULT);
-    OutputContext outputContext = createMockOutputContext(counters, appId, uniqueId, auxiliaryService);
 
     Configuration conf = createConfiguration(outputContext, IntWritable.class, LongWritable.class,
         shouldCompress, -1);
@@ -1339,9 +1394,8 @@ public class TestUnorderedPartitionedKVWriter {
     TezCounters counters = new TezCounters();
     String uniqueId = UUID.randomUUID().toString();
     int dagId = 1;
-    String auxiliaryService = defaultConf.get(TezConfiguration.TEZ_AM_SHUFFLE_AUXILIARY_SERVICE_ID,
+    OutputContext outputContext = createMockOutputContext(counters, appId, uniqueId,
         TezConfiguration.TEZ_AM_SHUFFLE_AUXILIARY_SERVICE_ID_DEFAULT);
-    OutputContext outputContext = createMockOutputContext(counters, appId, uniqueId, auxiliaryService);
 
     Configuration conf = createConfiguration(outputContext, IntWritable.class, LongWritable.class,
         shouldCompress, maxSingleBufferSizeBytes);
