@@ -43,6 +43,7 @@ import org.apache.tez.client.registry.AMRegistryUtils;
 import org.apache.tez.dag.api.TezConfiguration;
 
 import com.fasterxml.jackson.core.JsonParseException;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 
 import org.slf4j.Logger;
@@ -63,6 +64,9 @@ public final class ZkAMRegistryClient extends AMRegistryClient {
   private CuratorFramework client;
   private TreeCache cache;
   private ZkRegistryListener listener;
+  // Number of start() calls not yet matched by close(). The instance is shared by every TezClient of the
+  // namespace, so the ZooKeeper client is opened by the first start() and closed by the last close().
+  private int refCount = 0;
 
   private ZkAMRegistryClient(final Configuration conf) {
     this.conf = conf;
@@ -83,7 +87,9 @@ public final class ZkAMRegistryClient extends AMRegistryClient {
      * shut down shared ZooKeeper clients via this shutdown hook to prevent resource leaks.
      */
     Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-      INSTANCES.values().forEach(ZkAMRegistryClient::close);
+      synchronized (ZkAMRegistryClient.class) {
+        INSTANCES.values().forEach(ZkAMRegistryClient::closeZkClient);
+      }
     }));
   }
 
@@ -127,15 +133,27 @@ public final class ZkAMRegistryClient extends AMRegistryClient {
     }
   }
 
-  public void start() throws Exception {
-    ZkConfig zkConf = new ZkConfig(this.conf);
-    client = zkConf.createCuratorFramework();
-    cache = new TreeCache(client, zkConf.getZkNamespace());
-    client.start();
-    client.blockUntilConnected();
-    cache.start();
-    listener = new ZkRegistryListener();
-    cache.getListenable().addListener(listener);
+  /**
+   * Starts this registry client, or only takes another reference to it if it is already started. Every call that
+   * returns normally must be matched by one {@link #close()}.
+   */
+  public synchronized void start() throws Exception {
+    if (refCount == 0) {
+      ZkConfig zkConf = new ZkConfig(this.conf);
+      client = zkConf.createCuratorFramework();
+      cache = new TreeCache(client, zkConf.getZkNamespace());
+      listener = new ZkRegistryListener();
+      try {
+        client.start();
+        client.blockUntilConnected();
+        cache.getListenable().addListener(listener);
+        cache.start();
+      } catch (Exception | Error e) {
+        closeZkClient();
+        throw e;
+      }
+    }
+    refCount++;
   }
 
   @Override
@@ -150,14 +168,36 @@ public final class ZkAMRegistryClient extends AMRegistryClient {
     return amRecordCache.values().stream().map(AMRecord::new).collect(Collectors.toList());
   }
 
+  /**
+   * Releases one reference taken by {@link #start()}. The ZooKeeper client is closed when the last one is released.
+   */
   @Override
-  public void close() {
-    IOUtils.closeQuietly(cache);
-    IOUtils.closeQuietly(client);
+  public synchronized void close() {
+    if (refCount == 0) {
+      return;
+    }
+    if (--refCount == 0) {
+      closeZkClient();
+    }
   }
 
-  public boolean isInitialized() {
-    return listener.initialized;
+  private synchronized void closeZkClient() {
+    IOUtils.closeQuietly(cache);
+    IOUtils.closeQuietly(client);
+    cache = null;
+    client = null;
+    listener = null;
+    refCount = 0;
+    amRecordCache.clear();
+  }
+
+  @VisibleForTesting
+  CuratorFramework getCuratorClient() {
+    return client;
+  }
+
+  public synchronized boolean isInitialized() {
+    return listener != null && listener.initialized;
   }
 
   /**
@@ -166,7 +206,7 @@ public final class ZkAMRegistryClient extends AMRegistryClient {
    */
   private class ZkRegistryListener implements TreeCacheListener {
 
-    private boolean initialized = false;
+    private volatile boolean initialized = false;
 
     @Override
     public void childEvent(final CuratorFramework clientParam, final TreeCacheEvent event) throws Exception {

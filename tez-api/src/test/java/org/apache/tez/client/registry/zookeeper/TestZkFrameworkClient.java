@@ -25,9 +25,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 import org.apache.commons.io.IOUtils;
 import org.apache.curator.framework.CuratorFramework;
+import org.apache.curator.framework.imps.CuratorFrameworkState;
 import org.apache.curator.test.TestingServer;
 import org.apache.hadoop.registry.client.binding.RegistryUtils;
 import org.apache.hadoop.registry.client.types.ServiceRecord;
@@ -201,6 +204,61 @@ public class TestZkFrameworkClient {
 
     // Should not throw exception
     zkFrameworkClient.killApplication(appId);
+  }
+
+  /**
+   * Every TezClient builds its own ZkFrameworkClient, and all of them share the ZkAMRegistryClient of the
+   * namespace. Starting many of them must not open one ZooKeeper connection each, and releasing some of them
+   * must not close the connection the others still use.
+   */
+  @Test
+  public void testManyClientsShareOneZkConnection() throws Exception {
+    TezConfiguration tezConf = createTezConf();
+    ApplicationId appId = ApplicationId.newInstance(System.currentTimeMillis(), 1);
+    registerMockAM(tezConf, appId, "test-host", 12345);
+
+    long curatorThreadsBefore = countCuratorFrameworkThreads();
+    int numClients = 20;
+    List<ZkFrameworkClient> clients = new ArrayList<>();
+    for (int i = 0; i < numClients; i++) {
+      ZkFrameworkClient client = new ZkFrameworkClient();
+      client.init(tezConf);
+      client.start();
+      clients.add(client);
+    }
+    ZkAMRegistryClient registry = ZkAMRegistryClient.getClient(tezConf);
+    CuratorFramework sharedCurator = registry.getCuratorClient();
+
+    assertEquals(1, countCuratorFrameworkThreads() - curatorThreadsBefore,
+        "Starting " + numClients + " framework clients of one namespace should open a single ZooKeeper client");
+
+    for (int i = 0; i < numClients - 1; i++) {
+      clients.get(i).close();
+      // releasing a reference twice must not drop somebody else's
+      clients.get(i).close();
+    }
+    ZkFrameworkClient last = clients.get(numClients - 1);
+    assertEquals(CuratorFrameworkState.STARTED, sharedCurator.getState(),
+        "The shared ZooKeeper client must stay open while a framework client still uses it");
+    LambdaTestUtils.await(1000, 100, last::isZkInitialized);
+    assertEquals("test-host", last.getApplicationReport(appId).getHost());
+
+    last.close();
+    assertEquals(CuratorFrameworkState.STOPPED, sharedCurator.getState(),
+        "The shared ZooKeeper client should be closed once the last framework client is closed");
+
+    zkFrameworkClient = new ZkFrameworkClient();
+    zkFrameworkClient.init(tezConf);
+    zkFrameworkClient.start();
+    LambdaTestUtils.await(1000, 100, () -> zkFrameworkClient.isZkInitialized());
+    assertEquals("test-host", zkFrameworkClient.getApplicationReport(appId).getHost(),
+        "A framework client started after the last close should reconnect");
+  }
+
+  private static long countCuratorFrameworkThreads() {
+    return Thread.getAllStackTraces().keySet().stream()
+        .filter(t -> t.isAlive() && t.getName().startsWith("Curator-Framework"))
+        .count();
   }
 
   private TezConfiguration createTezConf() {

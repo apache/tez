@@ -53,11 +53,12 @@ public class ZkFrameworkClient extends FrameworkClient {
   }
 
   @Override
-  public void start() {
+  public synchronized void start() {
     if (isRunning) {
       return;
     }
     try {
+      // takes a reference to the registry client shared by the namespace, released by close()
       amRegistryClient.start();
       isRunning = true;
     } catch (Exception e) {
@@ -67,13 +68,13 @@ public class ZkFrameworkClient extends FrameworkClient {
 
   @Override
   public void stop() {
-    isRunning = false;
     close();
   }
 
   @Override
-  public void close() {
-    if (amRegistryClient != null) {
+  public synchronized void close() {
+    if (isRunning) {
+      isRunning = false;
       amRegistryClient.close();
     }
   }
